@@ -32,7 +32,9 @@ extension ActiveAudioCapture {
 @MainActor
 protocol AudioManaging: AnyObject {
     var isKeepaliveRunning: Bool { get }
+    var isRecordPermissionGranted: Bool { get }
     var sessionNeedsDeactivationToRestoreOtherAudio: Bool { get }
+    var activeCaptureAppliesWhileDictating: Bool { get }
     var onSystemEvent: ((AudioSystemEvent) -> Void)? { get set }
     var onUnexpectedCaptureEnd: ((URL, Bool) -> Void)? { get set }
 
@@ -46,7 +48,9 @@ protocol AudioManaging: AnyObject {
 }
 
 extension AudioManaging {
+    var isRecordPermissionGranted: Bool { true }
     var sessionNeedsDeactivationToRestoreOtherAudio: Bool { false }
+    var activeCaptureAppliesWhileDictating: Bool { false }
 }
 
 /// Keeps AVAudioRecorders that stopped or failed to start alive until their audio queue is
@@ -150,11 +154,17 @@ final class SystemAudioManager: AudioManaging {
     private let session: any AudioSessionControlling
     private let voiceIsolation: VoiceIsolationSettings
     private let whileDictating: WhileDictatingAudioSettings
+    private let isInBackground: () -> Bool
     private var engine = AVAudioEngine()
     private var tapInstalled = false
     private var suppressedAlertInterruptions = false
     private var activeCaptureToken: UInt64 = 0
     private var sessionActive = false
+    private(set) var activeCaptureAppliesWhileDictating = false
+
+    var isRecordPermissionGranted: Bool {
+        AVAudioApplication.shared.recordPermission == .granted
+    }
 
     var sessionNeedsDeactivationToRestoreOtherAudio: Bool {
         sessionActive && (
@@ -180,11 +190,13 @@ final class SystemAudioManager: AudioManaging {
     init(
         session: any AudioSessionControlling = AVAudioSession.sharedInstance(),
         voiceIsolation: VoiceIsolationSettings = VoiceIsolationSettings(),
-        whileDictating: WhileDictatingAudioSettings = WhileDictatingAudioSettings()
+        whileDictating: WhileDictatingAudioSettings = WhileDictatingAudioSettings(),
+        isInBackground: @escaping () -> Bool = { false }
     ) {
         self.session = session
         self.voiceIsolation = voiceIsolation
         self.whileDictating = whileDictating
+        self.isInBackground = isInBackground
         installNotifications()
     }
 
@@ -263,6 +275,7 @@ final class SystemAudioManager: AudioManaging {
 
     func deactivateSession() {
         activeCaptureToken &+= 1
+        activeCaptureAppliesWhileDictating = false
         stopKeepalive()
         lastHighQualityBluetoothInputUID = nil
         routeAddedNewDevice = false
@@ -342,9 +355,13 @@ final class SystemAudioManager: AudioManaging {
         )
     }
 
-    /// The default capture and every idle keepalive mix with other audio. Labs › While
-    /// dictating changes only active capture; restoration deactivates before idle mixing.
-    /// This policy lives in HEXMobile, never in the keyboard's category options.
+    /// The default capture and every idle keepalive mix with other audio. Foreground HEXMobile
+    /// captures apply Labs › While dictating directly; during background/inactive warm keyboard
+    /// dictation, Lower audio is asserted by foreground HEXKeyboard (`BackgroundAudioDucker`) so
+    /// HEXMobile keeps its mixable `.playAndRecord` warm session invariant (avoiding background
+    /// `cannotInterruptOthers` refusals and deactivation/reactivation teardown). Pause media
+    /// stays in HEXMobile because a non-mixable keyboard session would interrupt HEXMobile's own
+    /// recorder. Restoration deactivates before idle mixing whenever HEXMobile altered options.
     ///
     /// A dictation records from Settings › Microphone's input for this route
     /// (`MicrophoneRoute.capture`): with Automatic (the default) a wired headset's
@@ -410,7 +427,11 @@ final class SystemAudioManager: AudioManaging {
             && currentBluetoothUID == lastHighQualityBluetoothInputUID
 
         var effectiveHighQuality = wantsHighQualityBluetooth && !(sameSettledBluetoothDevice && fellBackFromHighQualityBluetooth)
-        let behavior: WhileDictatingAudioBehavior = choice == nil || fallback ? .doNothing : whileDictating.behavior
+        let delegateLowerAudioToKeyboard = choice != nil && !fallback
+            && whileDictating.behavior == .lowerAudio && isInBackground()
+        let behavior: WhileDictatingAudioBehavior = (choice == nil || fallback || delegateLowerAudioToKeyboard)
+            ? .doNothing
+            : whileDictating.behavior
         let options = captureOptions(MicrophoneRoute.categoryOptions(
             allowingBluetooth: allowingBluetooth,
             voiceIsolation: voiceIsolationEnabled,
@@ -453,6 +474,7 @@ final class SystemAudioManager: AudioManaging {
         }
         try session.setActive(true, options: [])
         sessionActive = true
+        activeCaptureAppliesWhileDictating = choice != nil && !fallback && behavior != .doNothing
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         if #available(iOS 26.0, *), effectiveHighQuality {
             try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
@@ -468,7 +490,9 @@ final class SystemAudioManager: AudioManaging {
         try? session.prefer(input)
     }
 
-    /// Kept in the app target: no caller in HEXKeyboard can enable this policy.
+    /// Applied by HEXMobile for foreground captures (and background Pause media); during
+    /// background warm keyboard dictation, Lower audio is delegated to `BackgroundAudioDucker`
+    /// in foreground HEXKeyboard so HEXMobile's warm session stays invariant.
     private func captureOptions(
         _ base: AVAudioSession.CategoryOptions,
         behavior: WhileDictatingAudioBehavior
@@ -598,6 +622,7 @@ final class SystemAudioManager: AudioManaging {
                     guard let self else { return }
                     self.tapInstalled = false
                     self.sessionActive = false
+                    self.activeCaptureAppliesWhileDictating = false
                     self.suppressedAlertInterruptions = false
                     self.lastHighQualityBluetoothInputUID = nil
                     self.routeAddedNewDevice = false

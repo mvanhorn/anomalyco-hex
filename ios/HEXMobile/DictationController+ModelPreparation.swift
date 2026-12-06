@@ -85,6 +85,8 @@ extension DictationController {
                 self.publishKeyboardSnapshot()
                 if self.pendingHandoff != nil {
                     self.activateWarmSessionAndRunHandoff()
+                } else {
+                    self.completePendingAutomaticWarmIfReady()
                 }
                 self.syncMultilingualParakeet()
             } catch {
@@ -239,9 +241,14 @@ extension DictationController {
     /// Picks up a download that iOS cut off while Hex was in the background; FluidAudio
     /// resumes each file from the bytes it has.
     func appBecameActive() {
+        let wasInBackground = isInBackground
         isInBackground = false
+        if wasInBackground {
+            suppressedAutomaticWarmUntilForeground = false
+        }
         refreshWarmDuration()
         resumeInterruptedWarmSessionIfPossible()
+        reconcileAutomaticWarmSessionOnForeground()
         multilingualDownload.appBecameActive()
         keepOnlyThePickedSpeechModel()
         guard preparationFailedInBackground else { return }

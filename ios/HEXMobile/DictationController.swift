@@ -45,6 +45,7 @@ final class DictationController {
         let jobID: String?
         let style: DictationStyle
         let requestedAt: TimeInterval
+        var isAutomatic: Bool = false
     }
 
     var transcriber: any LocalTranscribing
@@ -176,6 +177,12 @@ final class DictationController {
     /// Whether Hex is in the background, where iOS suspends it and a download's connection
     /// drops.
     var isInBackground = false
+    /// Opportunistic warm-session request for users with an explicit Keep mic warm duration;
+    /// cleared on failure so it never retries in a loop.
+    var wantsAutomaticWarmSession = false
+    /// Preserves an explicit "Turn off" (`endWarmSession`) until Hex leaves and returns to the
+    /// foreground, or the user warms manually again.
+    var suppressedAutomaticWarmUntilForeground = false
     /// A model download or preparation step that failed while Hex was in the background, tried
     /// again on return.
     var preparationFailedInBackground = false
@@ -216,7 +223,7 @@ final class DictationController {
         // Before anything reads them: Parakeet's files live in the App Group now.
         SpeechModelStore.moveLegacyDownloads()
         let resolvedBridge = keyboardBridge ?? KeyboardBridge()
-        let resolvedAudio = audio ?? SystemAudioManager()
+        let resolvedAudio = audio ?? SystemAudioManager(isInBackground: { UIApplication.shared.applicationState != .active })
         let initialTranscriber = transcriber ?? ParakeetTranscriber()
 
         self.audio = resolvedAudio
@@ -550,6 +557,8 @@ final class DictationController {
         keyboardSessionTask?.cancel()
         keyboardSessionTask = nil
         pendingHandoff = nil
+        wantsAutomaticWarmSession = false
+        suppressedAutomaticWarmUntilForeground = true
 
         // Cancel an unaccepted in-progress recording, but preserve any already-accepted transcription!
         if case .recording(let session) = capture {
@@ -686,6 +695,15 @@ final class DictationController {
                 )
                 if warmSession.isSuspendedOnInterruption {
                     setWarmSession(warmSession.clearingInterruption())
+                }
+                if keyboardJobID == nil,
+                   !copyToPasteboard,
+                   !warmSession.isWarm,
+                   !OnboardingFixture.isSnapshot,
+                   !suppressedAutomaticWarmUntilForeground,
+                   keyboardBridge.hasExplicitWarmDuration {
+                    enableWarmSessionBookkeeping()
+                    startKeyboardSessionLoop()
                 }
                 refreshWarmExpiry()
                 audioLevel = 0
@@ -1089,7 +1107,8 @@ final class DictationController {
         }
 
         let jobID = capture.keyboardJobID
-        let signature = "\(state.rawValue)|\(jobID ?? "")|\(keyboardResult?.id ?? "")|\(displayedMessage?.text ?? "")"
+        let appDucksOtherAudio = (state == .starting || state == .recording) && audio.activeCaptureAppliesWhileDictating
+        let signature = "\(state.rawValue)|\(jobID ?? "")|\(keyboardResult?.id ?? "")|\(displayedMessage?.text ?? "")|\(appDucksOtherAudio)"
         if minInterval > 0,
            signature == lastPublishedSnapshotSignature,
            currentTime - lastPublishedSnapshotAt < minInterval {
@@ -1121,7 +1140,8 @@ final class DictationController {
                 heard: keyboardResult?.heard,
                 stages: keyboardResult?.stages,
                 translationFailure: keyboardResult?.translationFailure,
-                messageAt: displayedMessage?.at
+                messageAt: displayedMessage?.at,
+                appDucksOtherAudio: appDucksOtherAudio ? true : nil
             )
         )
     }

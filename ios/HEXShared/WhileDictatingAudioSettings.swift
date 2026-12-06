@@ -1,7 +1,9 @@
 import Foundation
 
-/// Desktop's RecordingAudioBehavior labels; only HEXMobile applies this policy.
-/// The keyboard's WebKit session cannot safely hold a ducking assertion.
+/// Desktop's RecordingAudioBehavior labels. Foreground HEXMobile captures apply all choices
+/// directly; during background warm keyboard dictation, Lower audio is asserted by foreground
+/// HEXKeyboard (`BackgroundAudioDucker`) while HEXMobile keeps its mixable warm session invariant.
+/// Cold in-keyboard WebKit capture never asserts ducking.
 nonisolated enum WhileDictatingAudioBehavior: String, CaseIterable, Sendable {
     case doNothing = "do-nothing"
     case lowerAudio = "lower-audio"

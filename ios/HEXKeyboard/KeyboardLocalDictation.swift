@@ -229,9 +229,89 @@ final class KeyboardLocalDictation {
     private var otherAudioAtStart = false
     /// After a capture ends, long enough for WebKit to have let its audio session go.
     static let resumeOtherAudioDelay: TimeInterval = 0.15
-    private var releaseGeneration = 0
+    /// Shared across keyboard instances so a newer capture or warm-duck start invalidates any
+    /// delayed WebKit `restoreAfterWebCapture` scheduled by an earlier instance.
+    private static var releaseGeneration = 0
+    /// Sentinel entry in `activeAudioHolders` while `warmAudioDucker` owns the keyboard session,
+    /// preventing delayed WebKit restore timers from unducking mid-dictation.
+    private static let warmDuckAudioHolderID = -1
     private var keyboardHiding = false
     private static let audioSessionQueue = DispatchQueue(label: "anomaly.hex.keyboard.audio-session", qos: .userInitiated)
+    /// Accessed exclusively on the serial `audioSessionQueue`.
+    nonisolated(unsafe) private static let warmAudioDucker = BackgroundAudioDucker()
+
+    /// Ducks other apps' audio from the foreground keyboard process while `HEXMobile` records
+    /// in the background over a warm `.playAndRecord` + `.mixWithOthers` session.
+    static func beginWarmDucking(
+        ownerID: Int,
+        jobID: String,
+        completion: (@MainActor (BackgroundAudioDucker.Outcome) -> Void)? = nil
+    ) {
+        let enabled = WhileDictatingAudioSettings().behavior == .lowerAudio
+        if enabled {
+            Self.releaseGeneration += 1
+            Self.pendingOtherAudioResume = false
+            Self.activeAudioHolders.insert(Self.warmDuckAudioHolderID)
+        }
+        audioSessionQueue.async {
+            let outcome = Self.warmAudioDucker.beginDucking(
+                ownerID: ownerID,
+                jobID: jobID,
+                ifEnabled: enabled,
+                session: AVAudioSession.sharedInstance()
+            )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch outcome {
+                    case .ducked, .alreadyDucked:
+                        break
+                    case .skippedDisabled, .skippedNoOtherAudio, .restored, .notDucked, .failed:
+                        Self.activeAudioHolders.remove(Self.warmDuckAudioHolderID)
+                    case .ignoredWrongOwner:
+                        break
+                    }
+                    completion?(outcome)
+                }
+            }
+        }
+    }
+
+    static func endWarmDucking(
+        ownerID: Int?,
+        jobID: String? = nil,
+        completion: (@MainActor (BackgroundAudioDucker.Outcome) -> Void)? = nil
+    ) {
+        audioSessionQueue.async {
+            let outcome = Self.warmAudioDucker.endDucking(
+                ownerID: ownerID,
+                jobID: jobID,
+                session: AVAudioSession.sharedInstance()
+            )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if outcome != .ignoredWrongOwner {
+                        Self.activeAudioHolders.remove(Self.warmDuckAudioHolderID)
+                    }
+                    completion?(outcome)
+                }
+            }
+        }
+    }
+
+    static func retryWarmDuckRestoreIfNeeded() {
+        audioSessionQueue.async {
+            let outcome = Self.warmAudioDucker.retryPendingRestore(
+                session: AVAudioSession.sharedInstance()
+            )
+            if outcome == .restored || outcome == .notDucked {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        Self.activeAudioHolders.remove(Self.warmDuckAudioHolderID)
+                    }
+                }
+            }
+        }
+    }
 
     /// Keyboard dictation sets this process's audio session to record (WebKit captures for
     /// it), and iOS mutes a recording session's haptics by default: key haptics stay on. Runs
@@ -586,7 +666,10 @@ final class KeyboardLocalDictation {
         }
         let voiceIsolationEnabled = VoiceIsolationSettings().isEnabled
         let label = armed ? ", touch-down" : ""
+        Self.activeAudioHolders.remove(Self.warmDuckAudioHolderID)
         Self.audioSessionQueue.async { [weak self, weak capture] in
+            // Defensively clear any leftover warm-session ducking before WebKit claims the mic.
+            _ = Self.warmAudioDucker.endDucking(ownerID: nil, session: AVAudioSession.sharedInstance())
             log.write("start(web\(label)): mic=\(Self.describe(AVAudioApplication.shared.recordPermission)) app=\(appAllowed ? "granted" : "no") speech=\(Self.describe(SFSpeechRecognizer.authorizationStatus())) \(KeyboardProbeLog.memory())")
             let otherAudio = AVAudioSession.sharedInstance().isOtherAudioPlaying
             let input = Self.microphone(for: microphone, voiceIsolation: voiceIsolationEnabled)
@@ -629,12 +712,12 @@ final class KeyboardLocalDictation {
         Self.pendingOtherAudioResume = Self.pendingOtherAudioResume || otherAudioAtStart
         otherAudioAtStart = false
         guard Self.pendingOtherAudioResume else { return }
-        releaseGeneration += 1
-        let generation = releaseGeneration
+        Self.releaseGeneration += 1
+        let generation = Self.releaseGeneration
         let settle = keyboardHiding ? 0.06 : Self.resumeOtherAudioDelay
         let restore = { [self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [self] in
-                guard releaseGeneration == generation, Self.activeAudioHolders.isEmpty,
+                guard Self.releaseGeneration == generation, Self.activeAudioHolders.isEmpty,
                       Self.pendingOtherAudioResume else { return }
                 Self.pendingOtherAudioResume = false
                 Self.audioSessionQueue.async {

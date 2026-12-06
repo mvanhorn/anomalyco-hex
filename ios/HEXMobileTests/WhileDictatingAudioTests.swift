@@ -197,6 +197,46 @@ final class WhileDictatingAudioTests: XCTestCase {
         XCTAssertEqual(session.calls, [.active(false, .notifyOthersOnDeactivation)])
     }
 
+    func testBackgroundLowerAudioKeepsWarmSessionInvariantAndDelegatesToKeyboard() throws {
+        WhileDictatingAudioSettings(defaults: defaults).behavior = .lowerAudio
+        let session = RecordingAudioSession()
+        let audio = SystemAudioManager(
+            session: session,
+            voiceIsolation: VoiceIsolationSettings(defaults: defaults),
+            whileDictating: WhileDictatingAudioSettings(defaults: defaults),
+            isInBackground: { true }
+        )
+
+        try audio.configureAudioSession(recordingFrom: nil)
+        XCTAssertEqual(session.categoryOptions, mixing)
+        XCTAssertFalse(audio.activeCaptureAppliesWhileDictating)
+
+        session.calls.removeAll()
+        try audio.configureAudioSession(recordingFrom: .automatic)
+        XCTAssertEqual(session.categoryOptions, mixing)
+        XCTAssertFalse(audio.activeCaptureAppliesWhileDictating)
+        XCTAssertFalse(audio.sessionNeedsDeactivationToRestoreOtherAudio)
+        XCTAssertFalse(session.calls.contains { if case .category = $0 { true } else { false } })
+
+        session.calls.removeAll()
+        try audio.configureAudioSession(recordingFrom: nil)
+        XCTAssertFalse(session.calls.contains(.active(false, .notifyOthersOnDeactivation)))
+        XCTAssertEqual(session.categoryOptions, mixing)
+    }
+
+    func testForegroundLowerAudioSetsActiveCaptureAppliesWhileDictating() throws {
+        WhileDictatingAudioSettings(defaults: defaults).behavior = .lowerAudio
+        let session = RecordingAudioSession()
+        let audio = manager(session)
+
+        try audio.configureAudioSession(recordingFrom: .automatic)
+        XCTAssertTrue(audio.activeCaptureAppliesWhileDictating)
+        XCTAssertTrue(session.categoryOptions.contains(.duckOthers))
+
+        try audio.configureAudioSession(recordingFrom: nil)
+        XCTAssertFalse(audio.activeCaptureAppliesWhileDictating)
+    }
+
     func testKeyboardCategoryOptionsStayMixableWithoutDuckingForEveryLabChoice() {
         for behavior in WhileDictatingAudioBehavior.allCases {
             WhileDictatingAudioSettings(defaults: defaults).behavior = behavior

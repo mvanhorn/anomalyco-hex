@@ -352,3 +352,17 @@ What the simulator proves and what only a physical iPhone can.
 - **No iOS CI:** Custom vocabulary is covered by unit tests only. No CI job
   compiles or tests the iOS targets, so these checks run only in a local
   `xcodebuild test`.
+- **Warm keyboard ducking and auto-arm (`#3505` follow-up, iPhone 17 Pro Max, iOS 27.2):**
+  - Baseline check on `origin/dev` (`37959a4`, containing `#3505`) with `Keep mic warm = 15m`
+    and `Labs › While dictating = Lower audio`: opening Hex left `keyboard.snapshot` at
+    `state: offline, expiresAt: 0`, and finishing an in-app dictation also returned to
+    `state: offline, expiresAt: 0`, so subsequent keyboard dictations ran cold WebKit and
+    stopped Spotify until `Keep mic warm` was manually toggled off and back on.
+  - Foreground `HEXKeyboard` `BackgroundAudioDucker` (`.playback`, `.voicePrompt`,
+    `[.mixWithOthers, .duckOthers, .interruptSpokenAudioAndMixWithOthers]`, `.default`
+    fallback) verified live against Spotify on iPhone 17 Pro Max (iOS 27.2): Spotify lowers
+    during warm keyboard dictation and restores on stop while `HEXMobile` keeps its mixable
+    warm session alive with zero app switching.
+  - CarPlay head-unit attenuation and `.spokenAudio` podcast pause/auto-resume remain
+    unverified on physical hardware; Simulator does not arbitrate cross-process
+    `AVAudioSession` interruptions.

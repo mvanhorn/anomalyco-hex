@@ -9,6 +9,7 @@ extension DictationController {
         }
         // Whatever made the keyboard open Hex, it isn't dictating by itself: the warm default is back.
         keyboardBridge.noteKeyboardOpenedHex()
+        suppressedAutomaticWarmUntilForeground = false
         refreshWarmDuration()
         // A language picked in the keyboard: prepare it before the handoff records.
         followDictationLanguageSetting()
@@ -61,7 +62,8 @@ extension DictationController {
             pendingHandoff = PendingKeyboardHandoff(
                 jobID: nil,
                 style: handoff.style,
-                requestedAt: now()
+                requestedAt: now(),
+                isAutomatic: handoff.isAutomatic
             )
         }
 
@@ -87,11 +89,18 @@ extension DictationController {
         fulfillPendingHandoffOrPrepare()
     }
 
-    func requestWarmSession() {
+    func requestWarmSession(automatic: Bool = false) {
+        if !automatic {
+            suppressedAutomaticWarmUntilForeground = false
+        } else if let existing = pendingHandoff, !existing.isAutomatic || existing.jobID != nil {
+            fulfillPendingHandoffOrPrepare()
+            return
+        }
         pendingHandoff = PendingKeyboardHandoff(
             jobID: nil,
             style: style,
-            requestedAt: now()
+            requestedAt: now(),
+            isAutomatic: automatic
         )
         fulfillPendingHandoffOrPrepare()
     }
@@ -134,6 +143,30 @@ extension DictationController {
                 } else {
                     handoffNotice = String(localized: "Timed out")
                 }
+            }
+            return
+        }
+
+        if handoff?.isAutomatic == true {
+            wantsAutomaticWarmSession = false
+            guard !OnboardingFixture.isSnapshot,
+                  keyboardBridge.hasExplicitWarmDuration,
+                  !suppressedAutomaticWarmUntilForeground,
+                  !isInBackground,
+                  !warmSession.isWarm,
+                  audio.isRecordPermissionGranted else {
+                return
+            }
+            do {
+                try audio.startKeepalive()
+                enableWarmSessionBookkeeping(preservingInterruptionSuspension: false)
+                startKeyboardSessionLoop()
+                publishKeyboardSnapshot()
+                resumePendingHandoffIfReady()
+            } catch {
+                // Automatic foreground warm fails silently (e.g. phone call or non-mixable
+                // audio active) and never surfaces a launch error banner or retries in a loop.
+                audio.stopKeepalive()
             }
             return
         }

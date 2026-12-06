@@ -4,9 +4,9 @@ import UIKit
 
 @MainActor
 final class KeyboardViewController: UIInputViewController {
-    private let bridge = KeyboardBridge()
+    let bridge = KeyboardBridge()
     let viewModel = KeyboardViewModel()
-    private let localDictation = KeyboardLocalDictation()
+    let localDictation = KeyboardLocalDictation()
     private var pollTimer: Timer?
     private var coldStartJobID = UUID().uuidString
     private var lastURLRefreshBucket: Int = 0
@@ -42,7 +42,7 @@ final class KeyboardViewController: UIInputViewController {
     }
     private static var inputViews: [Int: WeakInputView] = [:]
     private static var lastKeyboardID = 0
-    private let keyboardID: Int = {
+    let keyboardID: Int = {
         KeyboardViewController.lastKeyboardID += 1
         return KeyboardViewController.lastKeyboardID
     }()
@@ -65,7 +65,7 @@ final class KeyboardViewController: UIInputViewController {
     private var translationNoteWork: DispatchWorkItem?
     /// How long the note that a dictation went in as spoken stays up.
     static let translationNoteDuration: TimeInterval = 8
-    private var isShown = false
+    var isShown = false
     private var isSyncingFromBridge = false
     /// Retired while a newer Hex keyboard sits over this one in the same field (`KeyboardsOnScreen`):
     /// keeps listening and restores its surface if the newer one goes away.
@@ -98,6 +98,9 @@ final class KeyboardViewController: UIInputViewController {
     /// The Hex key's last touch-down (wall clock), where a start's probe timeline begins.
     private var hexKeyPressedAt: TimeInterval?
     private var warmStartTimeline: WarmStartTimeline?
+    var pendingWarmDuck: (jobID: String, sentAt: TimeInterval)?
+    var activeWarmDuckJobID: String?
+    var warmDuckAttemptToken = 0
     /// What `scheduleLaunchWork` will still run once the keys are up.
     private var launchWork: [DispatchWorkItem] = []
     /// iOS warned this keyboard about memory: optional work stays off.
@@ -131,7 +134,13 @@ final class KeyboardViewController: UIInputViewController {
     deinit {
         // iOS frees a keyboard it never said disappeared without another word.
         let id = keyboardID
+        let duckJobID = activeWarmDuckJobID
         Task { @MainActor in
+            if let duckJobID {
+                KeyboardLocalDictation.endWarmDucking(ownerID: id, jobID: duckJobID)
+            } else {
+                KeyboardLocalDictation.retryWarmDuckRestoreIfNeeded()
+            }
             KeyboardViewController.onScreen.disappeared(id)
             KeyboardViewController.inputViews.removeValue(forKey: id)?.view?.unmountHexViews()
         }
@@ -272,6 +281,8 @@ final class KeyboardViewController: UIInputViewController {
         // A dictation under way finishes without the keyboard, and the next one delivers it.
         liveTyping.keyboardWillHide()
         localDictation.keyboardWillHide()
+        endWarmDuckingIfRequested()
+        KeyboardLocalDictation.retryWarmDuckRestoreIfNeeded()
         endTypingLogSession(reason: "disappear", settleDictation: editContext)
         pollTimer?.invalidate()
         pollTimer = nil
@@ -639,6 +650,8 @@ final class KeyboardViewController: UIInputViewController {
         launchWork = []
         liveTyping.keyboardWillHide()
         localDictation.keyboardWillHide()
+        endWarmDuckingIfRequested()
+        KeyboardLocalDictation.retryWarmDuckRestoreIfNeeded()
         endTypingLogSession(reason: "superseded", settleDictation: nil)
         pollTimer?.invalidate()
         pollTimer = nil
@@ -970,6 +983,8 @@ final class KeyboardViewController: UIInputViewController {
         syncLocalDictationAvailability(access: effectiveFullAccess)
 
         guard effectiveFullAccess else {
+            endWarmDuckingIfRequested()
+            KeyboardLocalDictation.retryWarmDuckRestoreIfNeeded()
             viewModel.applyBridgeState(
                 hasFullAccess: false,
                 snapshot: .offline,
@@ -1029,6 +1044,7 @@ final class KeyboardViewController: UIInputViewController {
             clearPending: insertedResult,
             animated: animated
         )
+        syncWarmDucking(effectiveAppSnapshot: appSnapshot.droppingOrphanedJob(at: now), now: now)
 
         if viewModel.stagePhase == .starting || viewModel.stagePhase == .recording || viewModel.stagePhase == .transcribing {
             closeBarEmojiPanel()
@@ -1292,6 +1308,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             // Where the keyboard's memory is tight, the typing model makes room for dictation.
             KeyboardNeuralLM.shared.yieldForDictation()
+            self.endWarmDuckingIfRequested()
             self.localDictation.start(
                 in: self.view,
                 microphone: self.bridge.microphone,
@@ -1389,10 +1406,14 @@ final class KeyboardViewController: UIInputViewController {
             animated: true
         )
         bridge.send(.start, jobID: jobID, style: viewModel.style, sentAt: now)
+        if WhileDictatingAudioSettings().behavior == .lowerAudio {
+            pendingWarmDuck = (jobID: jobID, sentAt: now)
+        }
     }
 
     private func stopWarmDictation() {
         let now = Date().timeIntervalSince1970
+        endWarmDuckingIfRequested()
         guard let jobID = viewModel.currentSnapshot.jobID ?? viewModel.pendingCommand?.jobID else { return }
         viewModel.setPendingCommand(
             KeyboardViewModel.PendingCommand(kind: .stop, jobID: jobID, sentAt: now),
@@ -1404,6 +1425,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func cancelWarmDictation() {
         let now = Date().timeIntervalSince1970
+        endWarmDuckingIfRequested()
         guard let jobID = viewModel.currentSnapshot.jobID ?? viewModel.pendingCommand?.jobID else { return }
         viewModel.setPendingCommand(
             KeyboardViewModel.PendingCommand(kind: .cancel, jobID: jobID, sentAt: now),

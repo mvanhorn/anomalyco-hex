@@ -220,6 +220,10 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// When `message` was written (wall clock). The keyboard says it only for
     /// `messageShownFor` after that; nil (an earlier build's) reads as long past.
     let messageAt: TimeInterval?
+    /// True when `HEXMobile` itself applied `While dictating` (`Lower audio` / `Pause media`)
+    /// to this active capture, so `HEXKeyboard`'s `BackgroundAudioDucker` skips ducking and
+    /// never double-ducks during foreground/inactive or handoff transitions.
+    let appDucksOtherAudio: Bool?
 
     init(
         state: KeyboardDictationState,
@@ -236,7 +240,8 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
         heard: String? = nil,
         stages: DictationStages? = nil,
         translationFailure: TranslationFailure? = nil,
-        messageAt: TimeInterval? = nil
+        messageAt: TimeInterval? = nil,
+        appDucksOtherAudio: Bool? = nil
     ) {
         self.state = state
         self.heartbeat = heartbeat
@@ -253,6 +258,7 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
         self.stages = stages
         self.translationFailure = translationFailure
         self.messageAt = messageAt
+        self.appDucksOtherAudio = appDucksOtherAudio
     }
 
     var effectiveLoudnessDB: Float {
@@ -579,6 +585,16 @@ struct KeyboardBridge {
         nonmutating set {
             defaults?.set(newValue.rawValue, forKey: Key.warmDuration)
         }
+    }
+
+    /// True only when the user explicitly stored a non-Off warm duration (never true for the
+    /// iOS < 26 unstored default or the iOS 26+ `KeyboardSelfDictation.handedToHex` fallback).
+    var hasExplicitWarmDuration: Bool {
+        guard let raw = defaults?.string(forKey: Key.warmDuration),
+              let parsed = WarmSessionDuration(rawValue: raw) else {
+            return false
+        }
+        return parsed != .off
     }
 
     func defaultWarmDuration(

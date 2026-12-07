@@ -60,7 +60,7 @@ final class FullKeyboardView: UIView {
     private var barHold = HexKeyGesture()
     private var barHoldTouch: UITouch?
     private var barHoldWork: DispatchWorkItem?
-    private var lastDictation: DictationUndo?
+    private(set) var lastDictation: DictationUndo?
     private let inputModeListTouch = InputModeListTouch()
     /// The model's stage last seen, for a selection's dictation ending
     /// (`FullKeyboardView+Selection`).
@@ -211,6 +211,10 @@ final class FullKeyboardView: UIView {
             self.keyFeedback()
             if suggestion.kind == .emoji {
                 if self.acceptEmojiShortcode(suggestion) { return }
+                if case .appendAfterDictation = suggestion.emojiInsertion {
+                    guard let undo = self.lastDictation, self.dictationSitsAtCursor(undo) else { return }
+                    self.hideUndo()
+                }
                 self.recordEmojiUse(suggestion.replacement)
             }
             self.engine.acceptSuggestion(suggestion)
@@ -891,11 +895,13 @@ final class FullKeyboardView: UIView {
             if clipboardOffer?.leadsToAppleKeyboard != true { clipboardOffer = .dictation }
         }
         stripOffer = clipboardOffer
-        let quiet = lastDictation != nil || status != nil || clipboardOffer != nil
-        let contextTail = String((engine.typingContext ?? engine.textBefore ?? "").suffix(48))
+        let quiet = status != nil || clipboardOffer != nil
+        let contextTail = String((engine.stripBefore ?? engine.textBefore ?? "").suffix(48))
+        let dictationAtCursorText = lastDictation.flatMap { dictationSitsAtCursor($0) ? $0.text : nil }
         let stripEmojiKey = StripEmojiCacheKey(
             raw: engine.suggestions,
             contextTail: contextTail,
+            dictationText: dictationAtCursorText,
             quiet: quiet,
             showsEmoji: showsEmojiSuggestions,
             shortcodes: emojiShortcodesEnabled
@@ -930,6 +936,7 @@ final class FullKeyboardView: UIView {
     private struct StripEmojiCacheKey: Equatable {
         let raw: [KeyboardSuggestion]
         let contextTail: String
+        let dictationText: String?
         let quiet: Bool
         let showsEmoji: Bool
         let shortcodes: Bool
@@ -1304,6 +1311,12 @@ final class FullKeyboardView: UIView {
     func debugOfferRemove(_ language: String) {
         showStyleMenu()
         styleMenu?.debugOfferRemove(language)
+    }
+
+    /// True only while the last dictation sits immediately before the cursor (no moved cursor or selection).
+    func dictationSitsAtCursor(_ undo: DictationUndo) -> Bool {
+        guard let plan = undoPlan(undo) else { return false }
+        return plan.toEnd == 0 && plan.back == 0
     }
 
     /// Where the dictation is from the cursor, or nil when it can't be told apart from other

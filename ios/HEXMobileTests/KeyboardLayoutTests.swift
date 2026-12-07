@@ -3853,7 +3853,7 @@ final class FullKeyboardSettingsTests: XCTestCase {
 
     /// Emoji suggestions without the emoji key: the bottom row has no emoji key (123 in its
     /// place, as with Emoji off), while the strip still offers the typed word's emoji.
-    func testEmojiSuggestionsWithoutTheEmojiKey() {
+    func testEmojiSuggestionsWithoutTheEmojiKey() throws {
         let target = FixtureTextTarget(text: "we cry")
         target.autocapitalizationType = .none
         let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
@@ -3865,11 +3865,10 @@ final class FullKeyboardSettingsTests: XCTestCase {
         XCTAssertNil(view.engine.layout.key(.emoji), "no emoji key")
         XCTAssertTrue(view.showsEmojiSuggestions)
         let literal = KeyboardSuggestion(displayText: "“cry”", replacement: "cry", kind: .keepLiteral)
-        XCTAssertEqual(
-            view.withTypedWordEmoji([literal]),
-            [literal, KeyboardSuggestion(displayText: "😭", replacement: "😭", kind: .emoji)],
-            "cry offers 😭, the example Settings gives"
-        )
+        let cryStrip = try XCTUnwrap(view.withTypedWordEmoji([literal]))
+        XCTAssertEqual(cryStrip.first, literal)
+        XCTAssertEqual(cryStrip.dropFirst().first?.replacement, "😭", "cry offers 😭, the example Settings gives")
+        XCTAssertEqual(cryStrip.dropFirst().first?.emojiInsertion, .replaceWord(source: "cry"))
         let sobbing = FixtureTextTarget(text: "we sob")
         sobbing.autocapitalizationType = .none
         let sobView = FullKeyboardView(model: KeyboardViewModel(), target: sobbing)
@@ -3878,11 +3877,10 @@ final class FullKeyboardSettingsTests: XCTestCase {
         sobView.refreshEmojiKey()
         sobView.engine.configureForField()
         let sob = KeyboardSuggestion(displayText: "“sob”", replacement: "sob", kind: .keepLiteral)
-        XCTAssertEqual(
-            sobView.withTypedWordEmoji([sob]),
-            [sob, KeyboardSuggestion(displayText: "😭", replacement: "😭", kind: .emoji)],
-            "sob offers 😭 too, the tester's own word (a chat word since CLDR's keyword alone was too weak)"
-        )
+        let sobStrip = try XCTUnwrap(sobView.withTypedWordEmoji([sob]))
+        XCTAssertEqual(sobStrip.first, sob)
+        XCTAssertEqual(sobStrip.dropFirst().first?.replacement, "😭", "sob offers 😭 too, the tester's own word (a chat word since CLDR's keyword alone was too weak)")
+        XCTAssertEqual(sobStrip.dropFirst().first?.emojiInsertion, .replaceWord(source: "sob"))
 
         view.emojiOverride = true
         view.emojiSuggestionsOverride = false
@@ -3890,6 +3888,82 @@ final class FullKeyboardSettingsTests: XCTestCase {
         XCTAssertNotNil(view.engine.layout.key(.emoji))
         XCTAssertFalse(view.showsEmojiSuggestions)
         XCTAssertNil(view.withTypedWordEmoji([literal]), "and no emoji in the strip")
+    }
+
+    func testStripTrailingEmojiClusterStepDownDividersVoiceOverAndCompactUndo() throws {
+        // 1. Narrow-slot step-down keeps every visible emoji target >= 32 pt wide.
+        XCTAssertEqual(KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: 120), 3)
+        XCTAssertEqual(KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: 96), 3)
+        XCTAssertEqual(KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: 95), 2)
+        XCTAssertEqual(KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: 64), 2)
+        XCTAssertEqual(KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: 63), 1)
+        XCTAssertEqual(KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: 30), 1)
+
+        let emojis = [
+            KeyboardSuggestion(displayText: "😂", replacement: "😂", kind: .emoji, emojiInsertion: .appendAfterWord(source: "lol"), accessibilityName: "face with tears of joy"),
+            KeyboardSuggestion(displayText: "🤣", replacement: "🤣", kind: .emoji, emojiInsertion: .appendAfterWord(source: "lol"), accessibilityName: "rolling on the floor laughing"),
+            KeyboardSuggestion(displayText: "😆", replacement: "😆", kind: .emoji, emojiInsertion: .appendAfterWord(source: "lol"), accessibilityName: "grinning squinting face"),
+        ]
+        let wordI = KeyboardSuggestion(displayText: "I", replacement: "I", kind: .nextWord)
+        let wordYou = KeyboardSuggestion(displayText: "you", replacement: "you", kind: .nextWord)
+
+        // 2. Across SE (375), Pro (402), Pro Max (440), split Duo (~180), iPad floating (~320), and landscape (852):
+        for stripWidth: CGFloat in [180, 320, 330, 355, 393, 790] {
+            let strip = KeyboardStripView(frame: CGRect(x: 0, y: 0, width: stripWidth, height: 44))
+            strip.update(suggestions: [wordI, wordYou] + emojis, showsUndo: false, statusText: nil)
+            strip.layoutIfNeeded()
+            let frames = strip.emojiClusterView.visibleButtonFrames
+            let slotWidth = stripWidth / 3
+            XCTAssertEqual(frames.count, KeyboardStripEmojiCluster.visibleCount(for: 3, slotWidth: slotWidth), "width \(stripWidth)")
+            for frame in frames {
+                XCTAssertGreaterThanOrEqual(frame.width, min(slotWidth, KeyboardStripEmojiCluster.minimumItemWidth) - 0.1, "width \(stripWidth)")
+            }
+            for pair in zip(frames, frames.dropFirst()) {
+                XCTAssertLessThanOrEqual(pair.0.maxX, pair.1.minX + 0.1, "non-overlapping at width \(stripWidth)")
+            }
+            // Dividers appear between slots 0|1 and 1|2 when all three slots are filled.
+            XCTAssertNotNil(strip.activeDividerFrames[0], "0|1 divider at width \(stripWidth)")
+            XCTAssertNotNil(strip.activeDividerFrames[1], "1|2 divider at width \(stripWidth)")
+        }
+
+        // 3. [word, emoji...] places word in slot 0 and cluster in slot 2, with NO divider across empty slot 1.
+        let sparseStrip = KeyboardStripView(frame: CGRect(x: 0, y: 0, width: 393, height: 44))
+        sparseStrip.update(suggestions: [wordI] + emojis, showsUndo: false, statusText: nil)
+        sparseStrip.layoutIfNeeded()
+        XCTAssertEqual(KeyboardStripView.slots(for: [wordI] + emojis), [0, 2, 2, 2])
+        XCTAssertNil(sparseStrip.activeDividerFrames[0])
+        XCTAssertNil(sparseStrip.activeDividerFrames[1])
+
+        // 4. VoiceOver elements expose each visible emoji's CLDR accessibilityName.
+        let a11yElements = try XCTUnwrap(sparseStrip.emojiClusterView.accessibilityElements as? [NSObject])
+        XCTAssertEqual(
+            a11yElements.compactMap(\.accessibilityLabel),
+            ["face with tears of joy", "rolling on the floor laughing", "grinning squinting face"]
+        )
+
+        // 5. Post-dictation: compact Undo on leading edge + trailing emoji cluster without overlap.
+        let dictStrip = KeyboardStripView(frame: CGRect(x: 0, y: 0, width: 330, height: 44))
+        dictStrip.update(suggestions: emojis, showsUndo: true, statusText: nil)
+        dictStrip.layoutIfNeeded()
+        let undoButton = try XCTUnwrap(dictStrip.subviews.compactMap { $0 as? UIButton }.first { !$0.isHidden })
+        XCTAssertEqual(undoButton.configuration?.title, "Undo")
+        XCTAssertEqual(undoButton.accessibilityLabel, "Undo dictation")
+        XCTAssertLessThan(undoButton.frame.maxX, dictStrip.emojiClusterView.frame.minX, "Undo clears trailing emoji cluster")
+        XCTAssertEqual(dictStrip.emojiClusterView.visibleSuggestions.map(\.replacement), ["😂", "🤣", "😆"])
+        XCTAssertNil(dictStrip.activeDividerFrames[0])
+        XCTAssertNil(dictStrip.activeDividerFrames[1])
+
+        // 6. RTL mirrors trailing slot to index 0 and leading slots to 2, 1, 0 consistently across word-only and emoji strips.
+        let wordThe = KeyboardSuggestion(displayText: "the", replacement: "the", kind: .nextWord)
+        let rtlWords = KeyboardStripView.assignment(for: [wordI, wordYou, wordThe], showsUndo: false, isRTL: true)
+        XCTAssertEqual(rtlWords.singleSlots[2], wordI)
+        XCTAssertEqual(rtlWords.singleSlots[1], wordYou)
+        XCTAssertEqual(rtlWords.singleSlots[0], wordThe)
+        let rtl = KeyboardStripView.assignment(for: [wordI, wordYou] + emojis, showsUndo: false, isRTL: true)
+        XCTAssertEqual(rtl.singleSlots[2], wordI)
+        XCTAssertEqual(rtl.singleSlots[1], wordYou)
+        XCTAssertEqual(rtl.emojiClusterSlot, 0)
+        XCTAssertEqual(rtl.emojiCluster, emojis)
     }
 
     /// Settings › Keyboard › Number row is off by default, and `--number-row on|off` sets it.

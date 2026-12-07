@@ -1569,9 +1569,10 @@ emoji per family ("woman running", "man running"); your emoji break ties and fil
 the rest (`EmojiSuggester`). Search (the magnifier) types with the letter keys into
 a field in the strip, results above it, by name first. Holding an emoji with skin
 tones offers five; the one you pick is typed and kept for that emoji. While a word that
-names an emoji is typed ("smile" → 😊, "fuego" → 🔥 on the Spanish layout), the strip
-offers that one emoji: in the next empty slot, else in place of the right slot's runner-up
-word, else the centre's. A word names an emoji when it is the emoji's whole name or one of
+names an emoji is typed ("lol" → 😂 🤣 😆, "smile" → 😊 😄, "fuego" → 🔥 on the Spanish layout), the strip
+offers up to three matching emoji in the trailing slot (`KeyboardStripEmojiCluster`, stepping down
+`3 -> 2 -> 1` on narrow slots so each target stays at least 32 pt wide), falling back to a single
+emoji in the centre slot only when the trailing slot must keep a user vocabulary word. A word names an emoji when it is the emoji's whole name or one of
 Hex's chat words, in the layout's language or English, plurals and endings too, never a
 prefix ("smil") or a word only part of several names ("face", "hand"). "heart" is one of
 Hex's chat words, so it offers ❤️ though 45 emoji share it. A phrase is offered at the word
@@ -1579,14 +1580,19 @@ that names it ("thumbs" → 👍), not at its last word ("thumbs up"): the strip
 takes the place of what you typed, a revert, the word space will put in, or your own
 words, and isn't offered while space would put in another word, for a swiped word, or in a
 password, one-time code, username, email address or web address field, a secure one or
-one with autocorrect off (`FullKeyboardView.withTypedWordEmoji`). A tap types it with a
-space in the word's place ("smile" → "😊 "); Delete then takes the space and the left slot
+one with autocorrect off (`FullKeyboardView.withTypedWordEmoji`). A tap replaces the typed word with a
+space ("lol" → "😂 "); Delete then takes the space and the left slot
 offers the word back, as after an autocorrection, and Learn how I type records nothing
-(`FullKeyboardEngine.acceptEmoji`). Testers describe Apple's keyboard doing this on an
-iPhone; in the iOS 26.5 and 27.2 simulators it offers no emoji for "smile", "pizza" or
-"love", before or after the space, so the slot follows Hex's strip, not a measurement.
-After a space, an empty strip offers the finished word's own emoji ("pizza " → 🍕),
-never in place of word suggestions, and a tap adds it after the word. The App Group keeps a use count per emoji that halves every 10
+(`FullKeyboardEngine.acceptEmoji`). After a space or held SmartSpace (including trailing
+sentence punctuation such as "Lol. ", "Bam! ", or "lol... ", while ignoring abbreviations and
+decimals like "U.S. " or "3.14 "), the strip keeps the top two next-word suggestions in the
+leading slots and places the finished word's 1–3 emoji in the trailing slot (`FullKeyboardView.withStripEmoji`),
+matching Apple's iOS predictive bar; tapping appends the emoji after the word without replacing
+it. Right after dictation (`lastDictation` active), if the dictated ending matches an emoji
+("Lol", "Lol.", "Bam!"), compact `Undo` sits at the leading edge while 1–3 emoji appear in the
+trailing slot; tapping appends a space when needed plus the emoji and dismisses Undo. Each emoji
+chip carries an explicit insertion mode (`KeyboardSuggestion.EmojiInsertion`) that guards against
+stale taps if the word or dictation changes before tap delivery. The App Group keeps a use count per emoji that halves every 10
 days and each emoji's skin tone, no words (`EmojiUsageStore`); Clear emoji history
 empties it. The index is `HEXShared/FullKeyboard/Emoji/emoji-index-<lang>.txt`,
 built by `scripts/build-emoji-data.py` from Unicode's emoji-test.txt 18.0 and CLDR

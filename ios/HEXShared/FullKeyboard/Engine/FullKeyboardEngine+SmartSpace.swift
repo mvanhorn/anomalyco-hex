@@ -65,10 +65,21 @@ extension FullKeyboardEngine {
     /// Types the held space before a pick from the strip, which then offers the next word:
     /// the pick goes in after it, as after a typed space, never in the finished word's place.
     func typeHeldSpace(before suggestion: KeyboardSuggestion) {
+        let isAppendEmoji: Bool = {
+            guard suggestion.kind == .emoji else { return false }
+            switch suggestion.emojiInsertion {
+            case .replaceWord, .appendAfterDictation:
+                return false
+            case .appendAfterWord(let source):
+                return EmojiSuggester.finishedWord(before: stripBefore) == source
+            case nil:
+                return true
+            }
+        }()
         guard spacePending,
               suggestion.kind != .revert,
               !isRetroactiveReapplySuggestion(suggestion),
-              suggestions.contains(suggestion) else { return }
+              suggestions.contains(suggestion) || isAppendEmoji else { return }
         suggestionSpaceBefore = nil
         typingLog?.edit("insert", [
             TypingLogField("inserted", .string(" ")),

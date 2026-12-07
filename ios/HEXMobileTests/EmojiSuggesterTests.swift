@@ -140,6 +140,49 @@ final class EmojiSuggesterTests: XCTestCase {
         XCTAssertEqual(strip("heart "), ["❤️", "💕", "💖"])
         XCTAssertEqual(strip("fire "), ["🔥"])
         XCTAssertEqual(strip("smile "), ["😊", "😄"])
+        XCTAssertEqual(strip("lol "), ["😂", "🤣", "😆"])
+        XCTAssertEqual(strip("Bam "), ["💥"])
+        XCTAssertEqual(strip("Smh "), ["🤦", "🙄", "😒"])
+        XCTAssertEqual(strip("boom "), ["💥", "💣", "🔥"])
+        XCTAssertEqual(strip("shrug "), ["🤷", "😅", "🙃"])
+        XCTAssertEqual(strip("wtf "), ["😳", "😱", "🤯"])
+        XCTAssertEqual(strip("idk "), ["🤷"])
+        XCTAssertEqual(strip("oof "), ["😬", "😅", "💀"])
+        XCTAssertEqual(strip("yikes "), ["😬", "🫣", "😳"])
+        XCTAssertEqual(strip("welp "), ["🤷", "😅", "😬"])
+        XCTAssertEqual(strip("omw "), ["🏃", "🚗", "💨"])
+        XCTAssertEqual(strip("brb "), ["⏳", "👋", "🏃"])
+        XCTAssertEqual(strip("salute "), ["🫡"])
+
+        // Trailing sentence punctuation before space still matches ("Lol. ", "Bam! ", "lol... ", "Lol… ", "Bam!? ").
+        XCTAssertEqual(strip("Lol. "), ["😂", "🤣", "😆"])
+        XCTAssertEqual(strip("Bam! "), ["💥"])
+        XCTAssertEqual(strip("lol... "), ["😂", "🤣", "😆"])
+        XCTAssertEqual(strip("Lol… "), ["😂", "🤣", "😆"])
+        XCTAssertEqual(strip("Bam!? "), ["💥"])
+        XCTAssertEqual(strip("smh, "), ["🤦", "🙄", "😒"])
+
+        // Abbreviations, decimals, and ordinary non-emoji words stay clean.
+        for ignored in ["U.S. ", "e.g. ", "Mr. ", "3.14 ", "capital ", "better ", "flexible ", "bet ", "cap ", "flex "] {
+            XCTAssertEqual(strip(ignored), [], "no emoji for \(ignored.debugDescription)")
+        }
+    }
+
+    func testForDictatedTextMatchesTrailingWordWithOrWithoutPunctuation() throws {
+        let library = try library()
+        func dictated(_ text: String) -> [String] {
+            EmojiSuggester.forDictatedText(text, library: library).map { library.entries[$0].emoji }
+        }
+        XCTAssertEqual(dictated("Lol"), ["😂", "🤣", "😆"])
+        XCTAssertEqual(dictated("Lol."), ["😂", "🤣", "😆"])
+        XCTAssertEqual(dictated("Lol…"), ["😂", "🤣", "😆"])
+        XCTAssertEqual(dictated("Bam!"), ["💥"])
+        XCTAssertEqual(dictated("Bam!?"), ["💥"])
+        XCTAssertEqual(dictated("That was smh..."), ["🤦", "🙄", "😒"])
+        XCTAssertEqual(dictated("lol "), ["😂", "🤣", "😆"])
+        XCTAssertEqual(dictated("Hello world."), [])
+        XCTAssertEqual(dictated("U.S."), [])
+        XCTAssertEqual(dictated("3.14"), [])
     }
 
     func testTheWordBeingTypedHasTheFinishedWordsEmoji() throws {
@@ -183,19 +226,48 @@ final class EmojiSuggesterTests: XCTestCase {
         let literal = KeyboardSuggestion(displayText: "“smile”", replacement: "smile", kind: .keepLiteral)
         let smiles = KeyboardSuggestion(displayText: "smiles", replacement: "smiles", kind: .primary(autoReplace: false))
         let smiled = KeyboardSuggestion(displayText: "smiled", replacement: "smiled", kind: .secondary)
-        let chip = KeyboardSuggestion(displayText: "😊", replacement: "😊", kind: .emoji)
 
         let typing = view("we smile")
-        XCTAssertTrue(typing.withTypedWordEmoji(typing.engine.suggestions)?.contains(chip) == true, "\(typing.engine.suggestions)")
-        XCTAssertEqual(typing.withTypedWordEmoji([literal, smiles, smiled]), [literal, smiles, chip], "the right slot's word goes")
-        XCTAssertEqual(typing.withTypedWordEmoji([literal]), [literal, chip], "an empty slot first")
+        let liveChips = typing.withTypedWordEmoji(typing.engine.suggestions)?.filter { $0.kind == .emoji } ?? []
+        XCTAssertEqual(liveChips.map(\.replacement), ["😊", "😄"], "\(typing.engine.suggestions)")
+        XCTAssertTrue(liveChips.allSatisfy { $0.emojiInsertion == .replaceWord(source: "smile") })
+        XCTAssertTrue(liveChips.allSatisfy { ($0.accessibilityName?.isEmpty == false) })
+
+        let replacedRight = try XCTUnwrap(typing.withTypedWordEmoji([literal, smiles, smiled]))
+        XCTAssertEqual(replacedRight.prefix(2).map(\.replacement), ["smile", "smiles"], "the right slot's word goes")
+        XCTAssertEqual(replacedRight.dropFirst(2).map(\.replacement), ["😊", "😄"])
+
+        let appended = try XCTUnwrap(typing.withTypedWordEmoji([literal]))
+        XCTAssertEqual(appended.first, literal, "an empty slot first")
+        XCTAssertEqual(appended.dropFirst().map(\.replacement), ["😊", "😄"])
+
         let fix = KeyboardSuggestion(displayText: "smiled", replacement: "smiled", kind: .primary(autoReplace: true))
         XCTAssertNil(typing.withTypedWordEmoji([literal, fix, smiles]), "never while space puts in another word")
         let same = KeyboardSuggestion(displayText: "smile", replacement: "smile", kind: .primary(autoReplace: true))
-        XCTAssertEqual(typing.withTypedWordEmoji([literal, same, smiled]), [literal, same, chip])
+        let withSame = try XCTUnwrap(typing.withTypedWordEmoji([literal, same, smiled]))
+        XCTAssertEqual(withSame.prefix(2).map(\.replacement), ["smile", "smile"])
+        XCTAssertEqual(withSame.dropFirst(2).map(\.replacement), ["😊", "😄"])
+
         typing.engine.autocorrect.setVocabulary(["Smiley"])
         let yours = KeyboardSuggestion(displayText: "Smiley", replacement: "Smiley", kind: .secondary)
-        XCTAssertEqual(typing.withTypedWordEmoji([literal, smiles, yours]), [literal, chip, yours], "your own word stays")
+        let keptYours = try XCTUnwrap(typing.withTypedWordEmoji([literal, smiles, yours]))
+        XCTAssertEqual(keptYours.map(\.replacement), ["smile", "😊", "Smiley"], "your own word stays")
+
+        // Typing "lol" yields all 3 Apple laugh emoji in the trailing cluster with .replaceWord.
+        let lolView = view("lol")
+        let lolLiteral = KeyboardSuggestion(displayText: "“lol”", replacement: "lol", kind: .keepLiteral)
+        let lolWord = KeyboardSuggestion(displayText: "lol", replacement: "lol", kind: .primary(autoReplace: false))
+        let lolOther = KeyboardSuggestion(displayText: "lols", replacement: "lols", kind: .secondary)
+        let lolStrip = try XCTUnwrap(lolView.withTypedWordEmoji([lolLiteral, lolWord, lolOther]))
+        XCTAssertEqual(lolStrip.prefix(2).map(\.replacement), ["lol", "lol"])
+        XCTAssertEqual(lolStrip.dropFirst(2).map(\.replacement), ["😂", "🤣", "😆"])
+        XCTAssertTrue(lolStrip.dropFirst(2).allSatisfy { $0.emojiInsertion == .replaceWord(source: "lol") })
+
+        // Ordinary English words that start with slang stems keep normal completions intact.
+        for word in ["capital", "better", "flexible"] {
+            let wordLit = KeyboardSuggestion(displayText: "“\(word)”", replacement: word, kind: .keepLiteral)
+            XCTAssertNil(view(word).withTypedWordEmoji([wordLit]), "no emoji chip for \(word)")
+        }
 
         XCTAssertNil(view("we smil").withTypedWordEmoji([literal, smiles, smiled]), "a prefix")
         XCTAssertNil(view("we smile", emoji: false).withTypedWordEmoji([literal]), "Settings › Keyboard › Emoji off")
@@ -209,6 +281,47 @@ final class EmojiSuggesterTests: XCTestCase {
         ] {
             XCTAssertNil(view("we smile", field: refuse).withTypedWordEmoji([literal]), "a field that refuses emoji")
         }
+    }
+
+    func testWithStripEmojiKeepsTwoNextWordsAndOffersPostDictationEmoji() throws {
+        let suite = "anomaly.hex.tests.emoji-strip"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func makeView(_ text: String) -> (FixtureTextTarget, FullKeyboardView) {
+            let target = FixtureTextTarget(text: text)
+            target.autocapitalizationType = .none
+            let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
+            view.emojiOverride = true
+            view.makeEmojiUsage = { EmojiUsageStore(defaults: defaults) }
+            view.refreshEmojiKey()
+            view.engine.configureForField()
+            return (target, view)
+        }
+        let nextWords = ["I", "you", "the"].map { KeyboardSuggestion(displayText: $0, replacement: $0, kind: .nextWord) }
+
+        let (_, lolView) = makeView("lol ")
+        let lolStrip = lolView.withStripEmoji(nextWords, quiet: false)
+        XCTAssertEqual(lolStrip.map(\.replacement), ["I", "you", "😂", "🤣", "😆"])
+        XCTAssertTrue(lolStrip.dropFirst(2).allSatisfy { $0.emojiInsertion == .appendAfterWord(source: "lol") })
+
+        let (_, bamView) = makeView("Bam ")
+        let bamStrip = bamView.withStripEmoji(nextWords, quiet: false)
+        XCTAssertEqual(bamStrip.map(\.replacement), ["I", "you", "💥"])
+        XCTAssertEqual(bamStrip.last?.emojiInsertion, .appendAfterWord(source: "bam"))
+
+        let (_, smhView) = makeView("Smh ")
+        let smhStrip = smhView.withStripEmoji(nextWords, quiet: false)
+        XCTAssertEqual(smhStrip.map(\.replacement), ["I", "you", "🤦", "🙄", "😒"])
+        XCTAssertTrue(smhStrip.dropFirst(2).allSatisfy { $0.emojiInsertion == .appendAfterWord(source: "smh") })
+
+        let (dictTarget, dictView) = makeView("")
+        dictTarget.insertText("Lol.")
+        dictView.didInsertDictation("Lol.", before: "", after: "")
+        let dictStrip = dictView.withStripEmoji([], quiet: false)
+        XCTAssertEqual(dictStrip.map(\.replacement), ["😂", "🤣", "😆"])
+        XCTAssertTrue(dictStrip.allSatisfy { $0.emojiInsertion == .appendAfterDictation(needsLeadingSpace: true) })
+        XCTAssertEqual(dictView.withStripEmoji([], quiet: true), [], "status or clipboard still suppresses post-dictation emoji")
     }
 
     func testSearchMatchesNamesBeforeKeywords() throws {

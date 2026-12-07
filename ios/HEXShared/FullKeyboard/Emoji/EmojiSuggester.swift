@@ -165,15 +165,59 @@ nonisolated enum EmojiSuggester {
         return picked
     }
 
-    /// A finished word's own emoji for the suggestion strip ("pizza " → 🍕): only strong
-    /// matches (an emoji's whole name in the keyboard's language or English, or one of Hex's
-    /// chat words), at most `limit`, one per family. Nothing after a stopword, a number or
-    /// punctuation.
+    /// Punctuation allowed immediately after a finished or dictated word before matching its emoji.
+    private static let trailingSentenceMarks: Set<Character> = [".", "!", "?", ",", "…"]
+    /// Common abbreviations ending in a period that should not trigger strip emoji ("Mr. ", "Dr. ").
+    private static let periodAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "st", "vs", "jr", "sr", "inc", "ltd", "etc",
+    ]
+
+    /// Extracts the folded trailing word from `text` (no trailing space), optionally allowing a
+    /// trailing run of sentence/clause marks ("Lol.", "Bam!?", "lol...", "Lol…") while rejecting
+    /// abbreviations and decimals ("U.S.", "e.g.", "Mr.", "3.14").
+    static func trailingWord(in text: Substring, allowingTrailingPunctuation: Bool) -> String? {
+        guard !text.isEmpty, let lastChar = text.last, !lastChar.isWhitespace else { return nil }
+        let chunk = text.suffix(40).split(whereSeparator: \.isWhitespace).last ?? ""
+        guard !chunk.isEmpty else { return nil }
+        var core = chunk
+        var strippedPeriod = false
+        if allowingTrailingPunctuation, let mark = core.last, trailingSentenceMarks.contains(mark) {
+            while let tail = core.last, trailingSentenceMarks.contains(tail) {
+                if tail == "." { strippedPeriod = true }
+                core = core.dropLast()
+            }
+        }
+        guard !core.isEmpty,
+              core.last?.isLetter == true,
+              !core.contains("."),
+              core.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }),
+              let word = EmojiText.words(in: String(core)).last else { return nil }
+        if strippedPeriod, periodAbbreviations.contains(word) { return nil }
+        return word
+    }
+
+    /// The folded word finished just before a single trailing space ("pizza ", "Lol. ", "Bam! ").
+    static func finishedWord(before: String?) -> String? {
+        guard let before, before.hasSuffix(" "), !before.hasSuffix("  ") else { return nil }
+        return trailingWord(in: before.dropLast(), allowingTrailingPunctuation: true)
+    }
+
+    /// A finished word's own emoji for the suggestion strip ("pizza " → 🍕, "Lol. " → 😂 🤣 😆):
+    /// only strong matches (an emoji's whole name in the keyboard's language or English, or one
+    /// of Hex's chat words), at most `limit`, one per family. Nothing after a stopword, a number,
+    /// double space, or dotted abbreviation.
     static func forFinishedWord(_ before: String?, library: EmojiLibrary, limit: Int = 3) -> [Int] {
-        guard let before, before.hasSuffix(" ") else { return [] }
-        let trimmed = before.dropLast()
-        guard trimmed.last?.isLetter == true,
-              let word = EmojiText.words(in: String(trimmed.suffix(40))).last else { return [] }
+        guard let word = finishedWord(before: before) else { return [] }
+        return forWord(word, library: library, limit: limit)
+    }
+
+    /// Strong emoji matches for the final word of freshly dictated text ("Lol", "Lol.", "Bam!"),
+    /// requiring no trailing space.
+    static func forDictatedText(_ text: String?, library: EmojiLibrary, limit: Int = 3) -> [Int] {
+        guard let text else { return [] }
+        var trimmed = text[...]
+        while trimmed.last?.isWhitespace == true { trimmed = trimmed.dropLast() }
+        guard let word = trailingWord(in: trimmed, allowingTrailingPunctuation: true) else { return [] }
         return forWord(word, library: library, limit: limit)
     }
 

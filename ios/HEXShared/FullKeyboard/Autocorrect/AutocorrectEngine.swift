@@ -22,9 +22,37 @@ nonisolated struct KeyboardSuggestion: Equatable, Sendable {
         case revert
     }
 
+    /// How a strip `.emoji` pick edits the field, carrying the source word to reject stale taps.
+    enum EmojiInsertion: Equatable, Sendable {
+        /// Typed word with no trailing space yet ("lol" → 😂 ): replaces the matching token.
+        case replaceWord(source: String)
+        /// Finished word + space ("lol ", "Lol. "): flushes any held space and appends.
+        case appendAfterWord(source: String)
+        /// Immediately after a dictation ("Lol" / "Lol."): inserts a space if needed and appends.
+        case appendAfterDictation(needsLeadingSpace: Bool)
+    }
+
     let displayText: String
     let replacement: String
     let kind: Kind
+    /// Explicit edit mode for strip `.emoji` items; nil keeps legacy direct-caller behavior.
+    let emojiInsertion: EmojiInsertion?
+    /// Spoken name for VoiceOver on `.emoji` items (e.g. "face with tears of joy").
+    let accessibilityName: String?
+
+    init(
+        displayText: String,
+        replacement: String,
+        kind: Kind,
+        emojiInsertion: EmojiInsertion? = nil,
+        accessibilityName: String? = nil
+    ) {
+        self.displayText = displayText
+        self.replacement = replacement
+        self.kind = kind
+        self.emojiInsertion = emojiInsertion
+        self.accessibilityName = accessibilityName
+    }
 
     var willAutoReplace: Bool {
         if case .primary(let auto) = kind { return auto }

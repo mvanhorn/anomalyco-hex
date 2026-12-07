@@ -28,6 +28,7 @@ final class KeyboardStripView: UIView {
         didSet {
             guard textCenterY != oldValue else { return }
             for button in slotButtons { button.textCenterY = textCenterY }
+            emojiClusterView.textCenterY = textCenterY
             setNeedsLayout()
         }
     }
@@ -36,6 +37,7 @@ final class KeyboardStripView: UIView {
         didSet {
             guard chipHeight != oldValue else { return }
             for button in slotButtons { button.chipHeight = chipHeight }
+            emojiClusterView.chipHeight = chipHeight
             setNeedsLayout()
         }
     }
@@ -56,6 +58,7 @@ final class KeyboardStripView: UIView {
         didSet {
             guard pillInset != oldValue else { return }
             for button in slotButtons { button.pillInset = pillInset }
+            emojiClusterView.pillInset = pillInset
             setNeedsLayout()
         }
     }
@@ -77,6 +80,8 @@ final class KeyboardStripView: UIView {
     private let statusLabel = UILabel()
     private let undoChip = UIButton(type: .custom)
     private let slotButtons: [SlotButton] = [SlotButton(), SlotButton(), SlotButton()]
+    /// Renders 2–3 trailing emoji inside the trailing slot (internal for layout tests).
+    let emojiClusterView = KeyboardStripEmojiCluster()
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var showsUndo = false
     private var statusText: String?
@@ -145,6 +150,7 @@ final class KeyboardStripView: UIView {
         chip.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 13, bottom: 0, trailing: 13)
         chip.background.cornerRadius = 15
         undoChip.configuration = chip
+        undoChip.accessibilityLabel = String(localized: "Undo dictation")
         undoChip.isHidden = true
         undoChip.addTarget(self, action: #selector(handleUndo), for: .touchUpInside)
         // Apple's bar words: SF 17 pt regular in the bar's ink, no chip.
@@ -189,6 +195,10 @@ final class KeyboardStripView: UIView {
             button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(handleSlotHold(_:))))
             addSubview(button)
         }
+        emojiClusterView.onSelect = { [weak self] suggestion in
+            self?.onSelectSuggestion?(suggestion)
+        }
+        addSubview(emojiClusterView)
         applyPalette()
     }
 
@@ -237,6 +247,15 @@ final class KeyboardStripView: UIView {
         if let notice { noticeView?.show(notice) }
         if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
         let showsHint = fullAccessHint || notice != nil
+        let assignment = activeAssignment
+        let showsCompactUndo = showsUndo && !showsHint && !assignment.isEmpty
+        var undoConfig = undoChip.configuration
+        let undoTitle = showsCompactUndo ? String(localized: "Undo") : String(localized: "Undo dictation")
+        if undoConfig?.title != undoTitle {
+            undoConfig?.title = undoTitle
+            undoChip.configuration = undoConfig
+        }
+        undoChip.accessibilityLabel = String(localized: "Undo dictation")
         show(undoChip, showsUndo && !showsHint)
         let showsClipboard = showsClipboard
         var paste = pasteControl.configuration
@@ -267,19 +286,31 @@ final class KeyboardStripView: UIView {
         // Words swap letter by letter (and leave the same way when a chip or status takes the
         // strip); the strip being shown for the first time just draws them.
         let animated = animates
-        if showsHint || showsUndo || showsClipboard {
+        if showsHint || showsClipboard {
             show(statusLabel, false)
             slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: animated) }
-        } else if let statusText, suggestions.isEmpty {
+            emojiClusterView.isUserInteractionEnabled = false
+            show(emojiClusterView, false)
+            if !animated { emojiClusterView.configure(with: [], palette: palette) }
+        } else if !showsUndo, let statusText, suggestions.isEmpty {
             statusLabel.text = statusText
             show(statusLabel, true)
             slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: animated) }
+            emojiClusterView.isUserInteractionEnabled = false
+            show(emojiClusterView, false)
+            if !animated { emojiClusterView.configure(with: [], palette: palette) }
         } else {
             show(statusLabel, false)
-            let slots = Self.slots(for: suggestions)
             for (idx, button) in slotButtons.enumerated() {
-                let item = slots.firstIndex(of: idx).map { suggestions[$0] }
-                button.configure(with: item, palette: palette, animated: animated)
+                button.configure(with: assignment.singleSlots[idx], palette: palette, animated: animated)
+            }
+            if !assignment.emojiCluster.isEmpty {
+                emojiClusterView.configure(with: assignment.emojiCluster, palette: palette)
+                show(emojiClusterView, true)
+            } else {
+                emojiClusterView.isUserInteractionEnabled = false
+                show(emojiClusterView, false)
+                if !animated { emojiClusterView.configure(with: [], palette: palette) }
             }
         }
         setNeedsLayout()
@@ -321,11 +352,103 @@ final class KeyboardStripView: UIView {
     /// How small a chip is as it arrives and leaves (Kit's motion: in-place enters from 0.96).
     private static let chipScale: CGFloat = 0.96
 
-    /// Which slot shows each suggestion: in order, except a lone emoji, swiped word or reading
-    /// of one, which takes the centre. A revert keeps the left slot.
+    /// Resolved placement of suggestions into the three strip slots plus an optional multi-emoji
+    /// cluster in the trailing slot.
+    struct SlotAssignment: Equatable {
+        var singleSlots: [Int: KeyboardSuggestion] = [:]
+        var emojiCluster: [KeyboardSuggestion] = []
+        var emojiClusterSlot: Int?
+
+        var filledSlots: Set<Int> {
+            var set = Set(singleSlots.keys)
+            if let emojiClusterSlot { set.insert(emojiClusterSlot) }
+            return set
+        }
+
+        var isEmpty: Bool { singleSlots.isEmpty && emojiCluster.isEmpty }
+    }
+
+    private var isRTL: Bool {
+        effectiveUserInterfaceLayoutDirection == .rightToLeft
+    }
+
+    private var activeAssignment: SlotAssignment {
+        let showsHint = showsFullAccessHint || notice != nil
+        if showsHint || showsClipboard { return SlotAssignment() }
+        if !showsUndo, statusText != nil, currentSuggestions.isEmpty { return SlotAssignment() }
+        return Self.assignment(for: currentSuggestions, showsUndo: showsUndo, isRTL: isRTL)
+    }
+
+    /// Maps `suggestions` to single slots and an optional trailing-slot emoji cluster. Trailing
+    /// emoji beside words (or beside Undo after dictation) take the trailing logical slot; a lone
+    /// emoji without Undo stays centered in slot 1, and standalone emoji lists (e.g. `:shortcode`)
+    /// spread across slots 0–2.
+    static func assignment(
+        for suggestions: [KeyboardSuggestion],
+        showsUndo: Bool = false,
+        isRTL: Bool = false
+    ) -> SlotAssignment {
+        guard !suggestions.isEmpty else { return SlotAssignment() }
+        let slotOrder = isRTL ? [2, 1, 0] : [0, 1, 2]
+        let trailingSlot = slotOrder[2]
+
+        let trailingStart = suggestions.lastIndex(where: { $0.kind != .emoji }).map { $0 + 1 } ?? 0
+        let leading = Array(suggestions[..<trailingStart])
+        let trailingEmoji = Array(suggestions[trailingStart...])
+
+        if showsUndo {
+            guard !trailingEmoji.isEmpty else { return SlotAssignment() }
+            if trailingEmoji.count == 1 {
+                return SlotAssignment(singleSlots: [trailingSlot: trailingEmoji[0]])
+            }
+            return SlotAssignment(
+                emojiCluster: Array(trailingEmoji.prefix(3)),
+                emojiClusterSlot: trailingSlot
+            )
+        }
+
+        if !trailingEmoji.isEmpty, !leading.isEmpty {
+            var singleSlots: [Int: KeyboardSuggestion] = [:]
+            for (idx, item) in leading.prefix(2).enumerated() {
+                singleSlots[slotOrder[idx]] = item
+            }
+            if trailingEmoji.count == 1 {
+                singleSlots[trailingSlot] = trailingEmoji[0]
+                return SlotAssignment(singleSlots: singleSlots)
+            }
+            return SlotAssignment(
+                singleSlots: singleSlots,
+                emojiCluster: Array(trailingEmoji.prefix(3)),
+                emojiClusterSlot: trailingSlot
+            )
+        }
+
+        if suggestions.count == 1, ![.keepLiteral, .secondary, .revert].contains(suggestions[0].kind) {
+            return SlotAssignment(singleSlots: [1: suggestions[0]])
+        }
+        var singleSlots: [Int: KeyboardSuggestion] = [:]
+        for (idx, item) in suggestions.prefix(3).enumerated() {
+            singleSlots[slotOrder[idx]] = item
+        }
+        return SlotAssignment(singleSlots: singleSlots)
+    }
+
+    /// Which slot shows each suggestion, derived from `assignment(for:)` so the two never drift.
     static func slots(for suggestions: [KeyboardSuggestion]) -> [Int] {
-        if suggestions.count == 1, ![.keepLiteral, .secondary, .revert].contains(suggestions[0].kind) { return [1] }
-        return Array(suggestions.indices.prefix(3))
+        let resolved = assignment(for: suggestions)
+        var remaining = resolved.singleSlots.sorted { $0.key < $1.key }
+        var clusterLeft = resolved.emojiCluster.count
+        var result: [Int] = []
+        result.reserveCapacity(suggestions.count)
+        for item in suggestions {
+            if let matchIndex = remaining.firstIndex(where: { $0.value == item }) {
+                result.append(remaining.remove(at: matchIndex).key)
+            } else if clusterLeft > 0, let clusterSlot = resolved.emojiClusterSlot, item.kind == .emoji {
+                clusterLeft -= 1
+                result.append(clusterSlot)
+            }
+        }
+        return result
     }
 
     /// Clipboard chips replace the empty strip; suggestions and status win.
@@ -402,8 +525,12 @@ final class KeyboardStripView: UIView {
         undoChip.configuration = chip
         fullAccessHintView?.palette = palette
         noticeView?.palette = palette
-        for (item, slot) in Self.slots(for: currentSuggestions).enumerated() {
-            slotButtons[slot].configure(with: currentSuggestions[item], palette: palette, animated: false)
+        let assignment = activeAssignment
+        for (idx, button) in slotButtons.enumerated() {
+            button.configure(with: assignment.singleSlots[idx], palette: palette, animated: false)
+        }
+        if !assignment.emojiCluster.isEmpty {
+            emojiClusterView.configure(with: assignment.emojiCluster, palette: palette)
         }
         updateDividers(animated: false)
     }
@@ -417,15 +544,47 @@ final class KeyboardStripView: UIView {
         let midY = contentCenterY
         place(statusLabel, CGRect(x: 16, y: max(0, midY - 12), width: max(0, bounds.width - 32), height: 24))
         let chipH = min(34, max(18, min(bounds.height - 2 * pillInset, chipHeight ?? .infinity)))
-        // On the keyboard's middle, as Paste and Next keyboard, kept inside the strip.
+        // On the keyboard's middle, as Paste and Next keyboard, kept inside the strip — except when
+        // post-dictation emoji share the trailing slot, where compact Undo moves to the leading edge.
         let midX = barMidX ?? bounds.width / 2
+        let slots = currentSlotFrames
+        let assignment = activeAssignment
+        let showsHint = showsFullAccessHint || notice != nil
+        let showsCompactUndo = showsUndo && !showsHint && !assignment.isEmpty
         let chipSize = undoChip.sizeThatFits(CGSize(width: bounds.width, height: chipH))
-        place(undoChip, CGRect(
-            x: max(0, min(bounds.width - chipSize.width, midX - chipSize.width / 2)),
-            y: max(0, midY - chipH / 2),
-            width: chipSize.width,
-            height: chipH
-        ))
+        let undoRect: CGRect
+        if showsCompactUndo {
+            let inset: CGFloat = 8
+            if isRTL {
+                let trailingMaxX = slots[0].maxX + 6
+                let availableW = max(44, bounds.width - inset - trailingMaxX)
+                let width = min(chipSize.width, availableW)
+                undoRect = CGRect(
+                    x: max(trailingMaxX, bounds.width - inset - width),
+                    y: max(0, midY - chipH / 2),
+                    width: width,
+                    height: chipH
+                )
+            } else {
+                let trailingMinX = slots[2].minX - 6
+                let availableW = max(44, trailingMinX - inset)
+                let width = min(chipSize.width, availableW)
+                undoRect = CGRect(
+                    x: inset,
+                    y: max(0, midY - chipH / 2),
+                    width: width,
+                    height: chipH
+                )
+            }
+        } else {
+            undoRect = CGRect(
+                x: max(0, min(bounds.width - chipSize.width, midX - chipSize.width / 2)),
+                y: max(0, midY - chipH / 2),
+                width: chipSize.width,
+                height: chipH
+            )
+        }
+        place(undoChip, undoRect)
         let pasteW = pasteControl.sizeThatFits(CGSize(width: bounds.width, height: chipH)).width
         let nextSize = nextKeyboardChip.sizeThatFits(CGSize(width: bounds.width, height: chipH))
         // Laid out for what is shown, not what is still fading out.
@@ -457,10 +616,15 @@ final class KeyboardStripView: UIView {
         fullAccessHintView?.chipHeight = chipH
         if let noticeView { place(noticeView, noticeFrame) }
         noticeView?.chipHeight = chipH
-        let slots = currentSlotFrames
         for (idx, button) in slotButtons.enumerated() {
             button.inSystemPlatter = inSystemPlatter
             button.frame = slots[idx]
+        }
+        if let clusterSlot = assignment.emojiClusterSlot {
+            emojiClusterView.textCenterY = textCenterY
+            emojiClusterView.chipHeight = chipHeight
+            emojiClusterView.pillInset = pillInset
+            place(emojiClusterView, slots[clusterSlot])
         }
         updateDividers(animated: false)
     }
@@ -482,20 +646,26 @@ final class KeyboardStripView: UIView {
         return (0..<3).map { CGRect(x: CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
     }
 
+    /// Active divider frames (internal for layout tests).
+    var activeDividerFrames: [CGRect?] { dividerFrames }
+
     /// Apple's dividers: 1 pt wide, ending on the slot boundary, centred on the words' line, no
     /// taller than a chip (24 pt where there's room), and only between two filled slots (nothing
     /// to show, no dividers, as Apple's bar in a field it offers nothing for). Apple's bar hides
     /// both beside its bubble, and the one beside a revert. The last stands beside the Hex key.
     private var dividerFrames: [CGRect?] {
         let none: [CGRect?] = [nil, nil, nil]
-        guard !showsUndo, !showsClipboard, !showsFullAccessHint, notice == nil, statusText == nil || !currentSuggestions.isEmpty,
+        let assignment = activeAssignment
+        guard !showsClipboard, !showsFullAccessHint, notice == nil, !assignment.isEmpty,
+              statusText == nil || !currentSuggestions.isEmpty,
               bounds.width > 60 else { return none }
         let reverting = currentSuggestions.first?.kind == .revert
         let lineH: CGFloat = min(24, bounds.height - 2, chipHeight ?? .infinity, 2 * contentCenterY)
         let y = contentCenterY - lineH / 2
-        let slots = Self.slots(for: currentSuggestions)
-        let filled = Set(slots)
-        let bubbled: Set<Int> = appleBar ? Set(zip(currentSuggestions, slots).filter { $0.0.willAutoReplace || $0.0.kind == .revert }.map(\.1)) : []
+        let filled = assignment.filledSlots
+        let bubbled: Set<Int> = appleBar
+            ? Set(assignment.singleSlots.compactMap { ($0.value.willAutoReplace || $0.value.kind == .revert) ? $0.key : nil })
+            : []
         var frames = none
         for (index, slot) in currentSlotFrames.prefix(2).enumerated()
         where slot.maxX < bounds.width - 1 && filled.contains(index) && filled.contains(index + 1) && !(reverting && index == 0)
@@ -556,14 +726,15 @@ final class KeyboardStripView: UIView {
     }
 
     @objc private func handleSlotTap(_ sender: SlotButton) {
-        guard let item = Self.slots(for: currentSuggestions).firstIndex(of: sender.tag) else { return }
-        onSelectSuggestion?(currentSuggestions[item])
+        guard let suggestion = activeAssignment.singleSlots[sender.tag] else { return }
+        onSelectSuggestion?(suggestion)
     }
 
     @objc private func handleSlotHold(_ recognizer: UILongPressGestureRecognizer) {
         guard recognizer.state == .began, let slot = recognizer.view?.tag,
-              let item = Self.slots(for: currentSuggestions).firstIndex(of: slot) else { return }
-        onHoldSuggestion?(currentSuggestions[item])
+              let suggestion = activeAssignment.singleSlots[slot],
+              suggestion.kind != .emoji else { return }
+        onHoldSuggestion?(suggestion)
     }
 
     /// A chip whose touch can reach past its frame (`touchArea`, in the strip's coordinates): it
@@ -691,7 +862,7 @@ final class KeyboardStripView: UIView {
             self.palette = palette
             isAccessibilityElement = suggestion != nil
             isUserInteractionEnabled = suggestion != nil
-            accessibilityLabel = suggestion?.displayText
+            accessibilityLabel = suggestion?.accessibilityName ?? suggestion?.displayText
             accessibilityHint = suggestion?.kind == .revert ? String(localized: "Undoes the autocorrection") : nil
             label.text = suggestion?.displayText
             label.isHidden = suggestion == nil

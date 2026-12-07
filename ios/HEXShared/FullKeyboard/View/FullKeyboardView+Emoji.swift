@@ -336,69 +336,110 @@ extension FullKeyboardView {
 
     // MARK: - Strip
 
-    /// Up to three emoji for the word just finished, when the strip would be empty.
-    func emojiForFinishedWord() -> [KeyboardSuggestion] {
-        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching,
-              engine.target.autocorrectionType != .no else { return [] }
-        let before = engine.typingContext ?? routedTarget.document.documentContextBeforeInput
-        guard let before, before.hasSuffix(" "), !before.hasSuffix("  ") else { return [] }
-        guard let library = loadEmojiLibrary() else { return [] }
+    /// Builds up to three strip `.emoji` suggestions from matched `entries`, applying the user's
+    /// saved skin tones, VoiceOver names, and explicit insertion mode.
+    private func stripEmojiSuggestions(
+        for entries: [Int],
+        library: EmojiLibrary,
+        insertion: KeyboardSuggestion.EmojiInsertion
+    ) -> [KeyboardSuggestion] {
         let usage = currentEmojiUsage
-        return EmojiSuggester.forFinishedWord(before, library: library).map { entry in
-            let item = library.entries[entry]
-            let tone = item.hasTones ? usage.tone(for: item.emoji) : 0
-            let emoji = tone > 0 ? item.tones[tone - 1] : item.emoji
-            return KeyboardSuggestion(displayText: emoji, replacement: emoji, kind: .emoji)
+        return entries.map { entry in
+            let emoji = emojiText(entry, library: library, usage: usage)
+            return KeyboardSuggestion(
+                displayText: emoji,
+                replacement: emoji,
+                kind: .emoji,
+                emojiInsertion: insertion,
+                accessibilityName: library.name(of: entry)
+            )
         }
     }
 
-    /// The strip's suggestions with its emoji (`refreshStrip`): a shortcode's in its place; in an
-    /// empty strip or one of next words, the finished word's, unless `quiet` (Undo, a status or
-    /// a clipboard chip has the strip, and the next words go too); else the typed word's.
+    /// Up to three emoji for the word just finished ("pizza ", "Lol. ", or a held SmartSpace).
+    func emojiForFinishedWord() -> [KeyboardSuggestion] {
+        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching,
+              engine.target.autocorrectionType != .no else { return [] }
+        let before = engine.stripBefore ?? routedTarget.document.documentContextBeforeInput
+        guard let word = EmojiSuggester.finishedWord(before: before),
+              let library = loadEmojiLibrary() else { return [] }
+        let entries = EmojiSuggester.forWord(word, library: library, limit: 3)
+        guard !entries.isEmpty else { return [] }
+        return stripEmojiSuggestions(for: entries, library: library, insertion: .appendAfterWord(source: word))
+    }
+
+    /// Up to three emoji for the final word of freshly dictated text (`lastDictation.text`),
+    /// shown in the trailing slot beside compact Undo only while the cursor remains immediately
+    /// after the dictation.
+    func emojiForDictatedEnding() -> [KeyboardSuggestion] {
+        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching,
+              engine.target.autocorrectionType != .no,
+              let undo = lastDictation, !undo.text.isEmpty,
+              dictationSitsAtCursor(undo),
+              let library = loadEmojiLibrary() else { return [] }
+        let entries = EmojiSuggester.forDictatedText(undo.text, library: library, limit: 3)
+        guard !entries.isEmpty else { return [] }
+        let liveBefore = engine.typingContext ?? engine.textBefore
+        let needsLeadingSpace = liveBefore.flatMap(\.last).map { !$0.isWhitespace }
+            ?? !(undo.text.last?.isWhitespace ?? false)
+        return stripEmojiSuggestions(
+            for: entries,
+            library: library,
+            insertion: .appendAfterDictation(needsLeadingSpace: needsLeadingSpace)
+        )
+    }
+
+    /// The strip's suggestions with its emoji (`refreshStrip`): a shortcode's in its place; right
+    /// after dictation, the dictated word's emoji beside Undo (when no status/clipboard chip has
+    /// the strip); in an empty strip or one of next words, up to two next words plus the finished
+    /// word's 1–3 emoji in the trailing slot; else the typed word's emoji.
     func withStripEmoji(_ suggestions: [KeyboardSuggestion], quiet: Bool) -> [KeyboardSuggestion] {
         if let shortcodes = emojiShortcodeSuggestions() { return shortcodes }
+        if lastDictation != nil {
+            return quiet ? [] : emojiForDictatedEnding()
+        }
         guard suggestions.isEmpty || suggestions.first?.kind == .nextWord else {
             return withTypedWordEmoji(suggestions) ?? suggestions
         }
         guard !quiet else { return [] }
         let emoji = emojiForFinishedWord()
         guard !emoji.isEmpty else { return suggestions }
-        // The finished word's emoji, with next words beside it so every slot fills: one emoji
-        // takes the centre.
-        let words = Array(suggestions.prefix(max(0, 3 - emoji.count)))
-        return emoji.count == 1 && words.count == 2 ? [words[0], emoji[0], words[1]] : emoji + words
+        return Array(suggestions.prefix(2)) + emoji
     }
 
-    /// The strip while a word that names an emoji is typed ("smile" offers 😊, as Apple's
-    /// keyboard does): its emoji in the next empty slot, else in place of the right slot's
-    /// runner-up word, else the centre's; never in place of what you typed, a revert, the
-    /// word space will put in, or your own words, and never while space would put in another
-    /// word. Whole words only, as the finished word's emoji (`EmojiSuggester.forWord`), in a
-    /// field that takes them (`allowsEmojiShortcodes`), not for a swiped word (the strip
-    /// shows its readings). Nil leaves the strip as it is. A tap puts the emoji in the word's
-    /// place (`FullKeyboardEngine.acceptEmoji`).
+    /// The strip while a word that names an emoji is typed ("lol" offers 😂 🤣 😆, as Apple's
+    /// keyboard does): up to 3 emoji in the trailing slot (or slot 1 if slot 2 must keep a user
+    /// vocabulary word), never in place of what you typed, a revert, the word space will put in,
+    /// or your own words, and never while space would put in another word. Whole words only, as
+    /// the finished word's emoji (`EmojiSuggester.forWord`), in a field that takes them
+    /// (`allowsEmojiShortcodes`), not for a swiped word (the strip shows its readings). Nil leaves
+    /// the strip as it is. A tap replaces the typed word (`FullKeyboardEngine.acceptEmoji`).
     func withTypedWordEmoji(_ suggestions: [KeyboardSuggestion]) -> [KeyboardSuggestion]? {
         guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching, allowsEmojiShortcodes,
               !suggestions.contains(where: { $0.kind == .swiped }),
-              let token = AutocorrectEngine.currentToken(in: engine.typingContext ?? engine.textBefore),
+              let token = AutocorrectEngine.currentToken(in: engine.stripBefore ?? engine.textBefore),
               token.count >= 2, token.allSatisfy(\.isLetter),
               !(engine.target.documentContextAfterInput?.first.map { $0.isLetter || $0.isNumber } ?? false),
               !suggestions.contains(where: { $0.willAutoReplace && $0.replacement.caseInsensitiveCompare(token) != .orderedSame }),
-              let library = loadEmojiLibrary(),
-              let entry = EmojiSuggester.forWord(EmojiText.fold(token), library: library, limit: 1).first else { return nil }
-        let emoji = emojiText(entry, library: library, usage: currentEmojiUsage)
-        let chip = KeyboardSuggestion(displayText: emoji, replacement: emoji, kind: .emoji)
-        var strip = suggestions
-        if strip.count < 3 { return strip + [chip] }
+              let library = loadEmojiLibrary() else { return nil }
+        let folded = EmojiText.fold(token)
+        let entries = EmojiSuggester.forWord(folded, library: library, limit: 3)
+        guard !entries.isEmpty else { return nil }
+        let chips = stripEmojiSuggestions(for: entries, library: library, insertion: .replaceWord(source: folded))
+        if suggestions.count < 3 { return suggestions + chips }
         let autocorrect = engine.autocorrect
         func keeps(_ item: KeyboardSuggestion) -> Bool {
             item.kind == .keepLiteral || item.kind == .revert || item.willAutoReplace
                 || autocorrect.isVocabularySpelling(item.replacement) || autocorrect.isOwnSpelling(item.replacement)
                 || autocorrect.vocabularyCompletion(for: token) == item.replacement
         }
-        guard let slot = [2, 1].first(where: { !keeps(strip[$0]) }) else { return nil }
-        strip[slot] = chip
-        return strip
+        if !keeps(suggestions[2]) {
+            return Array(suggestions.prefix(2)) + chips
+        }
+        if !keeps(suggestions[1]) {
+            return [suggestions[0], chips[0], suggestions[2]]
+        }
+        return nil
     }
 
     // MARK: - Fixtures

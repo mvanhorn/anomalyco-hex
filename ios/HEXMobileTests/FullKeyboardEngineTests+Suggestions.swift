@@ -223,6 +223,161 @@ extension FullKeyboardEngineTests {
         XCTAssertTrue(journal.current.corrections.isEmpty, "no typing fix: \(journal.current.corrections)")
     }
 
+    func testExplicitEmojiInsertionsReplaceAppendGuardStaleTapsAndFlushSmartSpace() {
+        func clearField() {
+            while target.hasText { target.deleteBackward() }
+            engine.textDidChange()
+        }
+
+        // 1. Typing "lol" + picking 1st, 2nd, or 3rd emoji replaces "lol" and Delete reverts.
+        for emoji in ["😂", "🤣", "😆"] {
+            clearField()
+            type("lol")
+            let pick = KeyboardSuggestion(
+                displayText: emoji,
+                replacement: emoji,
+                kind: .emoji,
+                emojiInsertion: .replaceWord(source: "lol")
+            )
+            engine.acceptSuggestion(pick)
+            XCTAssertEqual(target.text, "\(emoji) ", "replaces lol with \(emoji)")
+            tap(.delete)
+            XCTAssertEqual(target.text, emoji)
+            XCTAssertEqual(engine.suggestions.first, suggestion("lol", .revert))
+            engine.acceptSuggestion(engine.suggestions[0])
+            XCTAssertEqual(target.text, "lol")
+        }
+
+        // 2. Finished "lol " + picking 2nd/3rd emoji appends without deleting "lol".
+        clearField()
+        type("lol ")
+        let rofl = KeyboardSuggestion(
+            displayText: "🤣",
+            replacement: "🤣",
+            kind: .emoji,
+            emojiInsertion: .appendAfterWord(source: "lol")
+        )
+        engine.acceptSuggestion(rofl)
+        XCTAssertEqual(target.text, "lol 🤣 ")
+
+        // 3. Stale-tap guards swallow queued taps when the word changed before tap delivery.
+        clearField()
+        type("lols")
+        let staleReplace = KeyboardSuggestion(
+            displayText: "😂",
+            replacement: "😂",
+            kind: .emoji,
+            emojiInsertion: .replaceWord(source: "lol")
+        )
+        engine.acceptSuggestion(staleReplace)
+        XCTAssertEqual(target.text, "lols", "stale replaceWord tap is swallowed")
+
+        clearField()
+        type("lol a")
+        let staleAppend = KeyboardSuggestion(
+            displayText: "😂",
+            replacement: "😂",
+            kind: .emoji,
+            emojiInsertion: .appendAfterWord(source: "lol")
+        )
+        engine.acceptSuggestion(staleAppend)
+        XCTAssertEqual(target.text, "lol a", "stale appendAfterWord tap is swallowed")
+
+        // 4. SmartSpace held space mid-sentence ("lo fox" -> "lol fox") flushes held space for
+        //    matching emoji and leaves held space intact on a stale emoji tap.
+        clearField()
+        target.insertText("lo fox")
+        target.adjustTextPosition(byCharacterOffset: -4)
+        engine.textDidChange()
+        engine.acceptSuggestion(suggestion("lol"))
+        XCTAssertEqual(target.text, "lol fox", "SmartSpace holds the trailing space before existing space")
+        XCTAssertTrue(engine.spacePending)
+        XCTAssertEqual(engine.stripBefore, "lol ", "strip sees the virtual trailing space")
+        let staleSmartSpace = KeyboardSuggestion(
+            displayText: "💥",
+            replacement: "💥",
+            kind: .emoji,
+            emojiInsertion: .appendAfterWord(source: "bam")
+        )
+        engine.acceptSuggestion(staleSmartSpace)
+        XCTAssertEqual(target.text, "lol fox", "stale appendAfterWord tap must not flush held space")
+        XCTAssertTrue(engine.spacePending)
+        let staleReplaceAfterSmartSpace = KeyboardSuggestion(
+            displayText: "😂",
+            replacement: "😂",
+            kind: .emoji,
+            emojiInsertion: .replaceWord(source: "lol")
+        )
+        engine.acceptSuggestion(staleReplaceAfterSmartSpace)
+        XCTAssertEqual(target.text, "lol fox", "stale replaceWord tap must not replace after SmartSpace holds a space")
+        XCTAssertTrue(engine.spacePending)
+        let appendAfterSmartSpace = KeyboardSuggestion(
+            displayText: "😂",
+            replacement: "😂",
+            kind: .emoji,
+            emojiInsertion: .appendAfterWord(source: "lol")
+        )
+        engine.acceptSuggestion(appendAfterSmartSpace)
+        XCTAssertEqual(target.text, "lol 😂 fox", "flushes held space and appends emoji cleanly without double spacing")
+    }
+
+    func testPostDictationEmojiAppendsAfterDictatedWordClearsUndoAndGuardsStaleTaps() throws {
+        func makeView() -> (FixtureTextTarget, FullKeyboardView) {
+            let field = FixtureTextTarget(text: "")
+            field.autocapitalizationType = .none
+            let view = FullKeyboardView(model: KeyboardViewModel(), target: field)
+            view.emojiOverride = true
+            view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
+            view.layoutIfNeeded()
+            return (field, view)
+        }
+
+        let (field1, view1) = makeView()
+        field1.insertText("Lol.")
+        view1.didInsertDictation("Lol.", before: "", after: "")
+        view1.layoutIfNeeded()
+        XCTAssertEqual(view1.stripView.emojiClusterView.visibleSuggestions.map(\.replacement), ["😂", "🤣", "😆"])
+        let laugh = try XCTUnwrap(view1.stripView.emojiClusterView.visibleSuggestions.first)
+        XCTAssertEqual(laugh.emojiInsertion, .appendAfterDictation(needsLeadingSpace: true))
+
+        view1.stripView.onSelectSuggestion?(laugh)
+        XCTAssertEqual(field1.text, "Lol. 😂 ", "inserts leading space and appends emoji without deleting Lol.")
+        XCTAssertTrue(view1.stripView.emojiClusterView.visibleSuggestions.isEmpty)
+
+        // Trailing whitespace already present: no double space.
+        let (field2, view2) = makeView()
+        field2.insertText("Lol ")
+        view2.didInsertDictation("Lol ", before: "", after: "")
+        view2.layoutIfNeeded()
+        let rofl = try XCTUnwrap(view2.stripView.emojiClusterView.visibleSuggestions.dropFirst().first)
+        XCTAssertEqual(rofl.emojiInsertion, .appendAfterDictation(needsLeadingSpace: false))
+        view2.stripView.onSelectSuggestion?(rofl)
+        XCTAssertEqual(field2.text, "Lol 🤣 ")
+
+        // Stale tap after host clears the field: undoPlan is nil so the queued tap is swallowed.
+        let (field3, view3) = makeView()
+        field3.insertText("Lol")
+        view3.didInsertDictation("Lol", before: "", after: "")
+        view3.layoutIfNeeded()
+        let stale = try XCTUnwrap(view3.stripView.emojiClusterView.visibleSuggestions.first)
+        while field3.hasText { field3.deleteBackward() }
+        view3.stripView.onSelectSuggestion?(stale)
+        XCTAssertEqual(field3.text, "", "stale post-dictation tap inserts nothing when undoPlan is nil")
+
+        // Moving the cursor earlier hides post-dictation emoji (Undo stays) and swallows queued taps.
+        let (field4, view4) = makeView()
+        field4.insertText("Lol.")
+        view4.didInsertDictation("Lol.", before: "", after: "")
+        view4.layoutIfNeeded()
+        let queuedBeforeMove = try XCTUnwrap(view4.stripView.emojiClusterView.visibleSuggestions.first)
+        field4.adjustTextPosition(byCharacterOffset: -4)
+        view4.textDidChange()
+        view4.layoutIfNeeded()
+        XCTAssertTrue(view4.stripView.emojiClusterView.visibleSuggestions.isEmpty, "moving cursor hides post-dictation emoji")
+        view4.stripView.onSelectSuggestion?(queuedBeforeMove)
+        XCTAssertEqual(field4.text, "Lol.", "queued post-dictation tap is swallowed when cursor moved")
+    }
+
     func testAPickedSuggestionMidSentenceTypesNoSecondSpace() {
         typeOverBrown()
         type("blac")
